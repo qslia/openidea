@@ -49,6 +49,13 @@ pub struct Project {
     /// Held for a whole scan of `backends`, so overlapping scans (project open, trust change)
     /// finish in turn and the last one reads the current trust.
     backend_scan: Arc<Mutex<()>>,
+    /// Folders with a working-copy marker that a scan did not make roots (svn missing, a format
+    /// it cannot read), with the marker's time then: saving files there does not scan again
+    /// until the marker or the svn settings change.
+    unresolved_markers: Arc<Mutex<HashMap<PathBuf, Option<std::time::SystemTime>>>>,
+    /// How svn runs for this project (Settings › Version Control › Subversion, its prompts);
+    /// `None` without Subversion support.
+    pub svn: Option<Arc<ide_svn::SvnContext>>,
     /// Explicitly opened external logs remain read-only and outside project indexing.
     pub(crate) external_log_repos: RwLock<Vec<Arc<Repo>>>,
     /// Incrementally maintained syntax trees of the open documents.
@@ -59,6 +66,9 @@ pub struct Project {
     pub detected_roots: Arc<RwLock<Vec<SourceFolder>>>,
     /// The excluded folders of the workspace's other projects; see [`member_excludes`].
     pub(crate) member_excludes: MemberExcludes,
+    /// Last reported trust state of attached workspace members, so trust changes on an
+    /// attached-only root still emit `ProjectTrustChanged` for the workspace window.
+    pub(crate) member_trust: RwLock<BTreeMap<PathBuf, bool>>,
     /// Per-project cache directory (build tool sync results…).
     pub cache_dir: PathBuf,
     /// Pending launches and retained snapshots, scoped to each workspace project.
@@ -156,6 +166,20 @@ impl Host {
         ide_build::gradle::forget_build_dirs(&root);
         let detected_roots = Arc::new(RwLock::new(ide_workspace::roots::detect(&root)));
         let member_excludes: MemberExcludes = Arc::new(RwLock::new(member_excludes(&settings, &root)));
+        let initial_member_trust: BTreeMap<PathBuf, bool> = ide_workspace::workspace::Workspace::load(&root)
+            .ok()
+            .flatten()
+            .map(|ws| {
+                ws.projects
+                    .into_iter()
+                    .filter(|p| p != &root)
+                    .map(|p| {
+                        let t = self.trust.trusted(&p).unwrap_or(false);
+                        (p, t)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let excludes = exclude_globs(&root, &settings.effective(), &detected_roots.read(), &member_excludes.read());
         let build_cache = self.local_data_dir.join("cache").join(project_key(&root)).join("build");
         let extra_roots = content_roots(&settings.effective(), &root, &build_cache, trusted.load(Ordering::Acquire));
@@ -227,6 +251,7 @@ impl Host {
                 ide_sdk::apply::configure_server(cfg, root, server_root, &effective);
                 ide_sdk::json_schemas::configure(cfg, root, &effective.json_schemas);
                 crate::ts_code_style::configure(cfg, server_root, &effective);
+                crate::ts_code_style::configure_inlay_hints(cfg, &effective);
                 ide_sdk::apply::configure_vue_module_resolution(cfg, &data_dir);
                 ide_sdk::apply::configure_path_aliases(cfg, server_root, &data_dir);
                 let css_modules = ide_tools::managed_npm_plugin(&data_dir, "css-modules-kit");
@@ -438,8 +463,18 @@ impl Host {
         documents.add_observer(tsc_watch.clone());
         let repos = Arc::new(RwLock::new(Repos::enclosing(&root)?));
         let backends: Arc<RwLock<Vec<Arc<dyn Backend>>>> = Arc::default();
-        let vcs_providers: Arc<[Arc<dyn BackendProvider>]> = self.vcs_providers.clone().into();
+        // Subversion's settings and prompts belong to this project (and its window).
+        let svn = self.subversion.map(|prompts| crate::svn::context(&sink, prompts));
+        if let Some(ctx) = &svn {
+            ctx.set_settings(crate::svn::settings(&settings.read_effective(|s| s.vcs.svn.clone())));
+        }
+        let mut providers = self.vcs_providers.clone();
+        if let Some(ctx) = &svn {
+            providers.push(Arc::new(ide_svn::Provider::new(ctx.clone())));
+        }
+        let vcs_providers: Arc<[Arc<dyn BackendProvider>]> = providers.into();
         let backend_scan: Arc<Mutex<()>> = Arc::default();
+        let unresolved_markers: Arc<Mutex<HashMap<PathBuf, Option<std::time::SystemTime>>>> = Arc::default();
         for repo in repos.read().all() {
             repo.set_execution_allowed(trusted.load(Ordering::Acquire));
         }
@@ -478,8 +513,8 @@ impl Host {
             let build_cache = build_cache.clone();
             let notify_watch_exhausted = notify_watch_exhausted.clone();
             let watcher_weak = watcher_weak.clone();
-            let (backends, vcs_providers, backend_scan) =
-                (backends.clone(), vcs_providers.clone(), backend_scan.clone());
+            let (backends, vcs_providers, backend_scan, unresolved_markers) =
+                (backends.clone(), vcs_providers.clone(), backend_scan.clone(), unresolved_markers.clone());
             let markers: Vec<String> = vcs_providers.iter().filter_map(|p| p.marker().map(str::to_owned)).collect();
             Watcher::start(
                 &root.clone(),
@@ -629,13 +664,17 @@ impl Host {
                             let is_marker = p.file_name().is_some_and(|n| markers.iter().any(|m| n == m.as_str()));
                             folders.extend(if !is_marker && p.is_dir() { Some(p.as_path()) } else { p.parent() });
                         }
-                        let appeared = folders
+                        let fresh: Vec<PathBuf> = folders
                             .iter()
-                            .any(|d| !known.iter().any(|r| r == d) && markers.iter().any(|m| d.join(m).exists()));
+                            .filter(|d| !known.iter().any(|r| r == *d) && markers.iter().any(|m| d.join(m).exists()))
+                            .filter(|d| unresolved_markers.lock().get(**d) != Some(&marker_time(d, &markers)))
+                            .map(|d| d.to_path_buf())
+                            .collect();
                         let gone = batch.removed.iter().any(|p| known.iter().any(|r| r.starts_with(p)));
-                        if appeared || gone {
+                        if !fresh.is_empty() || gone {
                             let (backends, providers, lock, trust) =
                                 (backends.clone(), vcs_providers.clone(), backend_scan.clone(), trusted.clone());
+                            let (unresolved, markers) = (unresolved_markers.clone(), markers.clone());
                             let (root, settings, sink, cache) =
                                 (root.clone(), settings.clone(), sink.clone(), build_cache.clone());
                             let rescan = move || {
@@ -646,6 +685,14 @@ impl Host {
                                     trusted: &trust,
                                 };
                                 scan.run(&root, &settings, &sink, &cache);
+                                // Still no root there: not asked again until its marker changes.
+                                let known: Vec<PathBuf> =
+                                    backends.read().iter().map(|b| b.root().to_path_buf()).collect();
+                                let mut unresolved = unresolved.lock();
+                                for d in fresh.into_iter().filter(|d| !known.contains(d)) {
+                                    let time = marker_time(&d, &markers);
+                                    unresolved.insert(d, time);
+                                }
                             };
                             if let Err(e) = std::thread::Builder::new().name("openidea-vcs-roots".into()).spawn(rescan)
                             {
@@ -785,11 +832,14 @@ impl Host {
             backends,
             vcs_providers,
             backend_scan,
+            unresolved_markers,
+            svn,
             external_log_repos: RwLock::default(),
             structure: Arc::new(StructureService::new(syntax.clone())),
             syntax,
             detected_roots,
             member_excludes,
+            member_trust: RwLock::new(initial_member_trust),
             cache_dir: self.local_data_dir.join("cache").join(&project_key),
             java_launches: Default::default(),
             kotlin_debug_notices: Mutex::default(),
@@ -906,7 +956,21 @@ impl Host {
             .with_local_external_tunnels(self.local_database_tunnels),
         );
         let http_history = Arc::new(ide_http::History::new(self.data_dir.join("http-history").join(project_key)));
-        let agents = Arc::new(ide_agent::AgentManager::new(
+        let agents = self.automations.take_or_build_project_agents(self, root, project_key, settings, sink);
+        (db, http_history, agents)
+    }
+
+    pub(crate) fn create_agent_manager(
+        &self,
+        root: &Path,
+        project_key: &str,
+        settings: &Arc<SettingsStore>,
+        sink: &SharedSink,
+        force_git_enabled: Option<bool>,
+    ) -> Arc<ide_agent::AgentManager> {
+        let live_external =
+            self.automations.live_external_task_ids_for((project_key != "__chat_automations__").then_some(root));
+        let agents = Arc::new(ide_agent::AgentManager::new_with_live_tasks(
             ide_agent::AgentPaths {
                 project_root: root.to_path_buf(),
                 store_dir: self.data_dir.join("agents").join(project_key),
@@ -929,11 +993,59 @@ impl Host {
                 })),
             },
             self.runtime.clone(),
+            &live_external,
         ));
         let settings = settings.clone();
         {
             let settings = settings.clone();
+            agents.set_security_hook(Arc::new(move || settings.effective().agent_security));
+        }
+        {
+            let settings = settings.clone();
             agents.set_new_task_approvals_hook(Arc::new(move || settings.effective().agents.new_task_approvals));
+        }
+        {
+            let trust = self.trust.clone();
+            agents.set_repo_trust_hook(Arc::new(move |repo_root| {
+                let _ = trust.reload();
+                trust.window_trusted(repo_root).unwrap_or(false)
+            }));
+        }
+        if project_key != "__chat_automations__" {
+            let trust = self.trust.clone();
+            agents.set_dispatch_trust_hook(Arc::new(move |proj_root, isolation| {
+                let _ = trust.reload();
+                if !trust.window_trusted(proj_root).unwrap_or(false) {
+                    return Err(format!("Paused: project {} is not trusted (Restricted Mode).", proj_root.display()));
+                }
+                if isolation == ide_agent::Isolation::Worktree
+                    && let Ok(Some(canon_repo)) = ide_agent::canonical_repo_root(proj_root)
+                    && !trust.window_trusted(&canon_repo).unwrap_or(false)
+                {
+                    return Err(format!(
+                        "Paused: Git repository {} is not trusted (trust the repository root before running worktree automations).",
+                        canon_repo.display()
+                    ));
+                }
+                Ok(())
+            }));
+        }
+        {
+            let automations = self.automations.clone();
+            let config_dir = self.config_dir.clone();
+            let data_dir = self.data_dir.clone();
+            let home_dir = self.home_dir();
+            let sink_c = sink.clone();
+            agents.set_scheduled_blocked_hook(Arc::new(move |meta, reason| {
+                automations.pause_blocked_scheduled_turn_raw(
+                    &config_dir,
+                    &data_dir,
+                    home_dir.as_deref(),
+                    Some(&sink_c),
+                    meta,
+                    reason,
+                );
+            }));
         }
         {
             let settings = settings.clone();
@@ -941,6 +1053,12 @@ impl Host {
                 let effective = settings.effective();
                 (effective.agents.network_retry_window, effective.agents.resume_interrupted)
             }));
+        }
+        if let Some(git_on) = force_git_enabled {
+            agents.set_git_enabled_hook(Arc::new(move || git_on));
+        } else {
+            let settings = settings.clone();
+            agents.set_git_enabled_hook(Arc::new(move || settings.effective().vcs.git.enabled));
         }
         let approvals = self.mcp_approvals.clone();
         let secrets = self.agent_secrets.clone();
@@ -979,6 +1097,21 @@ impl Host {
                 workspace_roots: crate::ops::agent::workspace_skill_roots(&mem_root),
             }
         }));
+        let plug_settings = settings.clone();
+        let plug_root = root.clone();
+        let plug_trust = self.trust.clone();
+        let plug_approvals = self.plugin_approvals.clone();
+        agents.set_plugins_policy_hook(Box::new(move || {
+            let layer = |scope| plug_settings.layer(scope).agents.plugins.clone();
+            let workspace_trusted = plug_trust.window_trusted(&plug_root).unwrap_or(false);
+            ide_agent::plugins::PluginsPolicy {
+                user: layer(ide_workspace::settings::SettingsScope::Global),
+                workspace: layer(ide_workspace::settings::SettingsScope::Project),
+                workspace_trusted,
+                workspace_roots: crate::ops::agent::workspace_skill_roots(&plug_root),
+                approved_capabilities: plug_approvals.snapshot(),
+            }
+        }));
         agents.set_mcp_servers_hook(Box::new(move || {
             crate::ops::agent::session_mcp_servers(&settings, &approvals, &secrets, &root)
         }));
@@ -986,7 +1119,7 @@ impl Host {
             let mcp_executable = self.mcp_executable.clone();
             agents.set_mcp_executable_hook(Box::new(move || mcp_executable.read().clone()));
         }
-        (db, http_history, agents)
+        agents
     }
 }
 
@@ -1089,11 +1222,14 @@ impl Host {
             backends: Arc::default(),
             vcs_providers: Arc::new([]),
             backend_scan: Arc::default(),
+            unresolved_markers: Arc::default(),
+            svn: None,
             external_log_repos: RwLock::default(),
             structure: Arc::new(StructureService::new(syntax.clone())),
             syntax,
             detected_roots: Arc::default(),
             member_excludes: Arc::default(),
+            member_trust: RwLock::default(),
             cache_dir: self.local_data_dir.join("cache").join(&project_key),
             java_launches: Default::default(),
             kotlin_debug_notices: Mutex::default(),
@@ -1294,6 +1430,11 @@ fn repository_searched(root: &Path, dir: &Path, settings: &ide_core::settings::S
         && Repos::searched(root, dir, &repository_scan_skips(settings))
 }
 
+/// When `dir`'s working-copy marker last changed.
+fn marker_time(dir: &Path, markers: &[String]) -> Option<std::time::SystemTime> {
+    markers.iter().find_map(|m| dir.join(m).metadata().and_then(|m| m.modified()).ok())
+}
+
 /// Asks `providers` in order about `folder`; the first to answer adds its working copy to
 /// `found`, unless one with the same root is there already.
 fn ask_providers<'a>(
@@ -1405,6 +1546,8 @@ impl Project {
     /// Looks for the non-Git working copies again: they are found in a trusted project only,
     /// so trusting it (or restricting it) changes the answer.
     pub fn refresh_backends(&self) {
+        self.apply_svn_settings();
+        self.unresolved_markers.lock().clear();
         let scan = BackendScan {
             backends: &self.backends,
             providers: &self.vcs_providers,
@@ -1412,6 +1555,24 @@ impl Project {
             trusted: &self.trusted,
         };
         scan.run(&self.root, &self.settings, &self.sink, &self.build_cache_dir());
+    }
+
+    /// Settings › Version Control › Subversion as this project has them, for its next svn
+    /// command. An untrusted project's own svn settings never run (as with its Git executable):
+    /// the global ones apply. Written only when they changed.
+    pub fn apply_svn_settings(&self) {
+        let Some(ctx) = &self.svn else { return };
+        let svn = if self.is_trusted() {
+            self.settings.read_effective(|s| s.vcs.svn.clone())
+        } else {
+            self.settings.layer(ide_workspace::settings::SettingsScope::Global).vcs.svn
+        };
+        let next = crate::svn::settings(&svn);
+        if ctx.settings() != next {
+            ctx.set_settings(next);
+            // Another svn may read the folders this one could not.
+            self.unresolved_markers.lock().clear();
+        }
     }
 
     /// Tells the UI that what version control reports changed without a file event (a file
@@ -1427,6 +1588,7 @@ impl Project {
         if !self.is_trusted() {
             return Vec::new();
         }
+        self.apply_svn_settings();
         let repos = self.repos.read();
         self.backends.read().iter().filter(|b| repos.at_root(b.root()).is_none()).cloned().collect()
     }

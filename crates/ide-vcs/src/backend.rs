@@ -25,8 +25,9 @@
 //! upcasting to `&dyn Any` and downcasting.
 
 use crate::{
-    BackendChangelist, BlameLine, BlockHistory, Branch, ChangedFile, Commit, CommitOptions, FileStatus, LineHunk,
-    LogDetails, LogQuery, PendingChange, Repo, RevisionChange, TextEncoding, VcsKind,
+    BackendChangelist, BlameLine, BlockHistory, Branch, ChangedFile, Commit, CommitOptions, ConflictDetail,
+    ConflictSide, FileStatus, LineHunk, LogDetails, LogQuery, MergeVersions, PendingChange, Repo, RevisionChange,
+    TextEncoding, VcsKind,
 };
 use ide_core::{CancellationToken, IdeError, IdeResult};
 use std::any::Any;
@@ -157,6 +158,12 @@ pub trait Backend: Send + Sync + Any {
     /// Files `commit` changed.
     fn commit_files(&self, commit: &str) -> IdeResult<Vec<ChangedFile>>;
 
+    /// What `commit` did to the one file `path`; `None` when it left the file as it was. Backends
+    /// that can read one file's change without listing the whole commit override this.
+    fn commit_file_change(&self, commit: &str, path: &str) -> IdeResult<Option<ChangedFile>> {
+        Ok(self.commit_files(commit)?.into_iter().find(|f| f.path == path))
+    }
+
     /// The per-file changes a set of commits made, for a combined diff.
     fn commits_changes(&self, commits: &[String]) -> IdeResult<Vec<RevisionChange>>;
 
@@ -223,6 +230,31 @@ pub trait Backend: Send + Sync + Any {
         Err(IdeError::unavailable("this version control system cannot switch branches"))
     }
 
+    // ---- conflicts ----
+
+    /// The merge editor's versions of conflicted `path`: base, yours and theirs.
+    fn conflict_versions(&self, _path: &Path, _encoding: TextEncoding) -> IdeResult<MergeVersions> {
+        Err(IdeError::unavailable("this version control system has no conflict versions"))
+    }
+
+    /// Resolves the conflicts of `paths` by taking one side whole (Accept Yours / Theirs).
+    fn accept_conflict_side(&self, _paths: &[PathBuf], _side: ConflictSide) -> IdeResult<()> {
+        Err(IdeError::unavailable("this version control system cannot accept a conflict side"))
+    }
+
+    /// Marks the conflicts of `paths` resolved with the files as they are on disk: after the
+    /// merge editor saved (`git add`, `svn resolve --accept working`).
+    fn mark_resolved(&self, paths: &[PathBuf]) -> IdeResult<()> {
+        self.stage(paths)
+    }
+
+    /// What is in conflict at `path`, where a backend has more than text conflicts
+    /// (Subversion's property and tree conflicts). Empty for Git: a conflicted file is a
+    /// text conflict.
+    fn conflict_details(&self, _path: &Path) -> IdeResult<Vec<ConflictDetail>> {
+        Ok(Vec::new())
+    }
+
     // ---- changelists the system keeps itself ----
 
     /// The working copy's own changelists (`svn changelist`, Perforce pending
@@ -276,8 +308,8 @@ pub trait Backend: Send + Sync + Any {
 
     /// Files or folders the IDE deleted (project tree Delete, refactorings).
     /// A checkout backend opens them for delete (`p4 delete`); Git records the
-    /// deletion at commit time, so this is a no-op. Called after they are gone
-    /// from disk.
+    /// deletion at commit time, but drops files that were only added from the
+    /// index. Called after they are gone from disk.
     fn files_deleted(&self, _paths: &[PathBuf]) -> IdeResult<()> {
         Ok(())
     }
@@ -317,6 +349,14 @@ impl Backend for Repo {
 
     fn log_details(&self, revision: &str) -> IdeResult<LogDetails> {
         Repo::log_details(self, revision)
+    }
+
+    fn conflict_versions(&self, path: &Path, encoding: TextEncoding) -> IdeResult<MergeVersions> {
+        Repo::merge_versions(self, path, encoding)
+    }
+
+    fn accept_conflict_side(&self, paths: &[PathBuf], side: ConflictSide) -> IdeResult<()> {
+        Repo::accept_conflict_side(self, paths, side)
     }
 
     fn status(&self) -> IdeResult<Vec<FileStatus>> {
@@ -388,6 +428,10 @@ impl Backend for Repo {
         Repo::commit_files(self, commit)
     }
 
+    fn commit_file_change(&self, commit: &str, path: &str) -> IdeResult<Option<ChangedFile>> {
+        Repo::commit_file_change(self, commit, path)
+    }
+
     fn commits_changes(&self, commits: &[String]) -> IdeResult<Vec<RevisionChange>> {
         Repo::commits_changes(self, commits)
     }
@@ -410,6 +454,11 @@ impl Backend for Repo {
 
     fn unstage(&self, paths: &[PathBuf]) -> IdeResult<()> {
         Repo::unstage(self, paths)
+    }
+
+    fn files_deleted(&self, paths: &[PathBuf]) -> IdeResult<()> {
+        let _scope = self.execution_scope();
+        crate::write::forget_deleted_added(self, paths)
     }
 
     fn discard(&self, paths: &[PathBuf]) -> IdeResult<()> {

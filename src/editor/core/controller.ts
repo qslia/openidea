@@ -37,6 +37,7 @@ import {
   opensExternally,
   resolveFileEditor,
   textEditorWrapperFor,
+  vcsMenuLabel,
   uriOpenerFor,
   useContributions,
   useEditorDocuments,
@@ -51,6 +52,7 @@ import {
   type TextEditorWrapperContribution,
 } from "@/workbench/contributions";
 import { useDistractionFree } from "@/workbench/distractionFree";
+import { useLineNumberOptions } from "./cm/lineNumberOptions";
 import { restoreMaximizedToolWindow } from "@/workbench/toolwindows/store";
 import { ask, confirm } from "@/workbench/messages";
 import { t, tx } from "@/platform/i18n";
@@ -134,6 +136,7 @@ import type { VirtualDocument } from "@/platform/ipc";
 import type { Scheduler } from "./sync/DocSync";
 import { selectedLineContext, selectedLines } from "./selectedLines";
 import { clearBreadcrumbOverrides, pruneBreadcrumbOverrides } from "./breadcrumbs";
+import { isMaximizedInSplit, toggleMaximizedInSplit } from "./splitSizes";
 
 export const fileKey = (path: string) => `file:${path}`;
 export const fileInput = (path: string): EditorInput => ({ kind: "file", key: fileKey(path), path });
@@ -505,6 +508,8 @@ export class EditorController implements SlotHost {
     );
     // Gutter, centred column and sticky lines follow Distraction Free Mode.
     this.disposers.push(useDistractionFree.subscribe(() => this.manager.applySettings()));
+    // Vim's `number` / `relativenumber` change every editor's line numbers.
+    this.disposers.push(useLineNumberOptions.subscribe(() => this.manager.applySettings()));
     this.disposers.push(
       useTextEditorWrappers.subscribe(({ wrappers }) => {
         this.upgradeWrappedImageTabs(wrappers);
@@ -1099,7 +1104,7 @@ export class EditorController implements SlotHost {
             { kind: "separator" },
             localHistoryMenu(slot.model.path),
             {
-              label: "Git",
+              label: vcsMenuLabel([slot.model.path]),
               submenu: gitMenuItems({ paths: [slot.model.path], file: true, ignore: true, editorSelection: true }),
             },
             { kind: "separator" },
@@ -2239,6 +2244,10 @@ export class EditorController implements SlotHost {
   changeSplitOrientation(paneId: string) {
     this.apply((s) => changeSplitOrientation(s, paneId));
   }
+  /** IDEA's Maximize Editor / Normalize Splits. */
+  maximizeInSplit(paneId: string) {
+    toggleMaximizedInSplit(useTabs.getState().layout, paneId);
+  }
   /** Open a lightweight aux editor (or a full window outside the project), then remove the original tab. */
   async detachTab(paneId: string, tabId: string): Promise<boolean> {
     const tab = useTabs.getState().panes[paneId]?.tabs.find((t) => t.id === tabId);
@@ -2687,6 +2696,10 @@ export class EditorController implements SlotHost {
             { label: "Move to Opposite Group", run: () => this.moveToOpposite(paneId, tab.id) },
             { label: "Open in Opposite Group", run: () => this.openInOpposite(paneId, tab.id) },
             { label: "Change Splitter Orientation", run: () => this.changeSplitOrientation(paneId) },
+            {
+              label: isMaximizedInSplit(useTabs.getState().layout, paneId) ? "Normalize Splits" : "Maximize Editor",
+              run: () => this.maximizeInSplit(paneId),
+            },
             { label: "Unsplit", run: () => void this.unsplit(paneId) },
             { label: "Unsplit All", run: () => void this.unsplitAll(paneId) },
           ] as MenuItem[])
@@ -2701,6 +2714,8 @@ export class EditorController implements SlotHost {
         : []),
       { kind: "action", action: "file.settings", arg: "editor.general.editorTabs", label: "Configure Editor Tabs…" },
       { kind: "separator" },
+      { kind: "action", action: "editor.reopenClosedTab", disabled: !reopenClosed(useTabs.getState()) },
+      { kind: "separator" },
       ...(path
         ? ([
             // Contributed groups (Run / Debug '…', More Run/Debug ›), each followed by a separator.
@@ -2709,7 +2724,9 @@ export class EditorController implements SlotHost {
             { kind: "separator" },
             localHistoryMenu(path),
             ...(inProject
-              ? ([{ label: "Git", submenu: gitMenuItems({ paths: [path], file: true, ignore: true }) }] as MenuItem[])
+              ? ([
+                  { label: vcsMenuLabel([path]), submenu: gitMenuItems({ paths: [path], file: true, ignore: true }) },
+                ] as MenuItem[])
               : []),
             { kind: "separator" },
             { kind: "action", action: "diff.compareWith", arg: path, label: "Compare With…" },

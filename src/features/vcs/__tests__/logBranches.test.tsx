@@ -31,7 +31,7 @@ vi.mock("@/platform/actions", async (importOriginal) => ({
   executeAction: execute,
 }));
 
-import { ContextMenuHost } from "@/ui";
+import { ContextMenuHost, iconMarkup } from "@/ui";
 import syncStyles from "../BranchSync.module.css";
 import { BranchesPanel } from "../log/BranchesPanel";
 import { FilterBar } from "../log/FilterBar";
@@ -100,6 +100,31 @@ describe("Git Log branches pane", () => {
     fireEvent.mouseDown(screen.getByText("feature"));
     expect(useGitLog.getState().filters.branches).toEqual([]);
     expect(screen.getByText("feature").closest("[data-row]")).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("collapses and expands every group from the toolbar", () => {
+    render(<BranchesPanel />);
+    expect(screen.getByText("feature")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Collapse All" }));
+    expect(screen.queryByText("feature")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Expand All" }));
+    expect(screen.getByText("feature")).toBeInTheDocument();
+  });
+
+  it("keeps the selected branch's groups open when collapsing", () => {
+    render(<BranchesPanel />);
+    fireEvent.mouseDown(screen.getByText("feature"));
+    fireEvent.click(screen.getByRole("button", { name: "Collapse All" }));
+    expect(screen.getByText("feature")).toBeInTheDocument();
+  });
+
+  it("binds Expand All / Collapse All to the primary modifier with plus and minus", () => {
+    render(<BranchesPanel />);
+    const tree = screen.getByRole("tree", { name: "Branches" });
+    fireEvent.keyDown(tree, { key: "-", ...cmd() });
+    expect(screen.queryByText("feature")).toBeNull();
+    fireEvent.keyDown(tree, { key: "=", ...cmd() });
+    expect(screen.getByText("feature")).toBeInTheDocument();
   });
 
   it("passes the selected branch to New Worktree", async () => {
@@ -480,5 +505,48 @@ describe("Git Log branches pane with several repositories", () => {
         { ref: "dev", repo: "/p/b", branch: bBranches[1] },
       ]),
     );
+  });
+});
+
+describe("the Log of a Subversion root", () => {
+  // An icon's drawing, to tell which icon a row shows.
+  const drawing = (markup: string | null) =>
+    [...new DOMParser().parseFromString(markup ?? "", "image/svg+xml").querySelectorAll("path, rect, circle")]
+      .map((e) => e.outerHTML.replace(/ (id|clip-path|mask)="[^"]*"/g, ""))
+      .join("");
+  const rowIcon = (label: string) =>
+    drawing(screen.getByText(label).closest("[data-row]")!.querySelector("svg")!.outerHTML);
+  const lines = [b("trunk", { current: true }), b("branches/humidity-alerts"), b("tags/v1.0")];
+
+  beforeEach(() => {
+    repoData.tags["/p"] = [];
+    useVcs.setState({ roots: ["/p"], kinds: { "/p": "subversion" }, branches: lines });
+  });
+  afterEach(() => useVcs.setState({ roots: [], kinds: {} }));
+
+  it("lists trunk, branches and tags directly, with the current line marked", () => {
+    render(<BranchesPanel />);
+    expect(screen.queryByText("HEAD (Current Branch)")).toBeNull();
+    expect(screen.queryByText("Local")).toBeNull();
+    for (const label of ["trunk", "branches", "humidity-alerts", "tags", "v1.0"]) {
+      expect(screen.getByText(label)).toBeInTheDocument();
+    }
+    const trunk = screen.getByText("trunk").closest("[data-row]")!;
+    expect(trunk).toHaveTextContent("current");
+  });
+
+  it("shows trunk and branches with the branch icon, tags with the tag icon", () => {
+    render(<BranchesPanel />);
+    const branch = drawing(iconMarkup("branch"));
+    expect(rowIcon("trunk")).toBe(branch);
+    expect(rowIcon("humidity-alerts")).toBe(branch);
+    expect(rowIcon("v1.0")).toBe(drawing(iconMarkup("tag")));
+    expect(rowIcon("trunk")).not.toBe(drawing(iconMarkup("current-branch")));
+  });
+
+  it("searches by text or revision", () => {
+    render(<FilterBar />);
+    expect(screen.getByPlaceholderText("Text or revision")).toBeInTheDocument();
+    useVcs.setState({ kinds: {} });
   });
 });
