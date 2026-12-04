@@ -188,6 +188,15 @@ pub(crate) fn read_dir_with(
                 (EntryKind::File, lmeta, None)
             };
             let is_dir = meta.is_dir();
+            // A dangling link is sized by its target's length, as `lstat` reports on Unix. A Windows
+            // junction's own size is 0, which the UI reads as a link to a folder (issue #7419).
+            let size = match (kind, target_kind) {
+                (EntryKind::Symlink, None) if meta.len() == 0 => {
+                    fs::read_link(&path).map_or(1, |t| t.as_os_str().len().max(1) as u64)
+                }
+                _ if is_dir => 0,
+                _ => meta.len(),
+            };
             let rel = path.strip_prefix(&base).unwrap_or(&path);
             let excluded = excludes.is_excluded(rel);
             let ignored = excluded || gitignore.is_ignored(&path, is_dir);
@@ -195,7 +204,7 @@ pub(crate) fn read_dir_with(
                 is_dir,
                 FileEntry {
                     hidden: name.starts_with('.'),
-                    size: if is_dir { 0 } else { meta.len() },
+                    size,
                     mtime_ms: mtime_ms(&meta),
                     name,
                     path: path.into(),
@@ -312,6 +321,11 @@ pub fn rename(from: &Path, to: &Path) -> IdeResult<()> {
 /// the same filesystem identity rules as [`rename`].
 pub fn validate_rename(from: &Path, to: &Path) -> IdeResult<()> {
     ops::validate_rename(from, to)
+}
+/// Whether two existing paths reach the same file or folder, however they are spelled:
+/// through links, with another case or with a trailing separator.
+pub fn same_file(a: &Path, b: &Path) -> IdeResult<bool> {
+    ops::reach_same_file(a, b)
 }
 /// Moves to the OS trash (recoverable), like IDEA's safe delete for files.
 /// Deletes permanently when the trash is unavailable.
