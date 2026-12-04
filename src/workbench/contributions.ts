@@ -854,6 +854,8 @@ export interface OpenEditorTab {
   icon: string;
   /** Activation order this session (higher is more recent); 0 if never active. */
   lastActive: number;
+  /** Pinned in some pane. */
+  pinned?: boolean;
 }
 
 /** MIME of a dragged editor tab: the payload is `{ paneId, tabId }` as JSON. */
@@ -2372,6 +2374,8 @@ export interface RunAnythingItem {
   icon?: string;
   /** Text put in the field when the item is completed with Tab (default: label). */
   completion?: string;
+  /** Whether Enter adds the label to command history (default: true; false for actions such as opening a project). */
+  addToHistory?: boolean;
   run(): void | Promise<void>;
 }
 
