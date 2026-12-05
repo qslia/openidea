@@ -36,6 +36,8 @@ pnpm install
 
 ```
 pnpm dev:app
+
+pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis
 ```
 
 推荐使用这个命令
