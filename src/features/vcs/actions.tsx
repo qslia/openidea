@@ -148,7 +148,7 @@ import { showSyncCommitsForCurrent } from "./SyncCommitsPopup";
 import { tx } from "@/platform/i18n";
 
 import { addToIgnore } from "./ignore";
-import { gateByVcsKind, SUBVERSION } from "./vcsKind";
+import { ANY_SUBVERSION, gateByVcsKind, SUBVERSION } from "./vcsKind";
 import { commitArg } from "./historyActions";
 import { openSvnMergeDialog, svnRevertRevision } from "./svnMerge";
 import { showSvnProperties, svnCleanup, svnLock, svnRelocate, svnUnlock, svnUpdateFiles } from "./svn";
@@ -1427,6 +1427,19 @@ export function registerVcsActions(): () => void {
       visibleWhen: SUBVERSION,
       keywords: ["svn", "branches", "trunk", "tags"],
       run: ({ arg }) => openSvnConfigureBranchesDialog(rootOfKind(operationRepo(arg), "subversion")),
+    },
+    {
+      // Version Control › Show Tool Window Tab › Show Working Copies (`Svn.Show.Working.Copies`).
+      id: "svn.showWorkingCopies",
+      title: "Show Working Copies",
+      category: "Subversion",
+      when: `${VCS} && ${ANY_SUBVERSION}`,
+      visibleWhen: ANY_SUBVERSION,
+      keywords: ["svn", "working copies information"],
+      run: () => {
+        selectGitTab("svnInfo");
+        showGitWindow();
+      },
     },
     {
       id: "svn.cleanup",
