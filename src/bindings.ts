@@ -594,6 +594,11 @@ export const commands = {
 	/**  Evaluate with an explicit DAP context: `repl`, `watch`, `hover` or `clipboard`. */
 	debugEvaluateIn: (session: DebugSessionId, frameId: number | null, expression: string, context: string | null) => typedError<Variable_Serialize, IdeError>(__TAURI_INVOKE("debug_evaluate_in", { session, frameId, expression, context })),
 	debugExceptionFilters: () => typedError<SessionExceptionFilters[], IdeError>(__TAURI_INVOKE("debug_exception_filters")),
+	/**
+	 *  Downloads a frame's Source Link file into the source cache (once) and returns its path;
+	 *  cancellable with `cancel_request(request)`.
+	 */
+	debugFetchSource: (request: RequestId, url: string) => typedError<string, IdeError>(__TAURI_INVOKE("debug_fetch_source", { request, url })),
 	/**  Force Step Over: step over with every breakpoint suspended until the step ends. */
 	debugForceStepOver: (session: DebugSessionId, threadId: number) => typedError<null, IdeError>(__TAURI_INVOKE("debug_force_step_over", { session, threadId })),
 	/**  A loopback port that is free right now, for a debug agent the launch line starts. */
@@ -655,8 +660,12 @@ export const commands = {
 	 *  an evaluation result's or an earlier read's address).
 	 */
 	debugReadMemory: (session: DebugSessionId, memoryReference: string, offset: number, count: number) => typedError<MemoryBlock, IdeError>(__TAURI_INVOKE("debug_read_memory", { session, memoryReference, offset, count })),
-	/**  HotSwap (Reload Changed Classes) in a java-debug session. */
-	debugRedefineClasses: (session: DebugSessionId) => typedError<HotSwapResult, IdeError>(__TAURI_INVOKE("debug_redefine_classes", { session })),
+	/**
+	 *  HotSwap (Reload Changed Classes) in a java-debug or java-analyzer session. java-analyzer
+	 *  reloads `class_files` when the build reported them, else the changed files under
+	 *  `output_dirs`; java-debug takes neither.
+	 */
+	debugRedefineClasses: (session: DebugSessionId, outputDirs: string[] | null, classFiles: string[] | null) => typedError<HotSwapResult, IdeError>(__TAURI_INVOKE("debug_redefine_classes", { session, outputDirs, classFiles })),
 	/**  Replaces all of this window's line breakpoints with `files`. */
 	debugReplaceBreakpoints: (files: { [key in string]: Breakpoint[] }) => typedError<null, IdeError>(__TAURI_INVOKE("debug_replace_breakpoints", { files })),
 	debugResolveVariable: (session: DebugSessionId, variable: Variable_Deserialize) => typedError<Variable_Serialize, IdeError>(__TAURI_INVOKE("debug_resolve_variable", { session, variable })),
@@ -1350,9 +1359,15 @@ export const commands = {
 	 */
 	lspSourceDefinition: (request: RequestId, doc: DocId, pos: Pos) => typedError<Location[], IdeError>(__TAURI_INVOKE("lsp_source_definition", { request, doc, pos })),
 	/**
-	 *  The document's Spring AOP markers (advised methods with their advices, advice methods with
-	 *  the methods they advise); `None` when no server attached to it provides them. Cancel with
+	 *  The methods an advice at `pos` (its name) advises, fetched lazily when its marker is clicked;
+	 *  `None` when no server attached to the document provides them. Cancel with
 	 *  `cancel_request(request)`.
+	 */
+	lspSpringAopAdvised: (request: RequestId, doc: DocId, pos: Pos) => typedError<SpringAopTarget[] | null, IdeError>(__TAURI_INVOKE("lsp_spring_aop_advised", { request, doc, pos })),
+	/**
+	 *  The document's Spring AOP markers (advised methods with their advices, advice methods with
+	 *  the number of the methods they advise); `None` when no server attached to it provides them.
+	 *  Cancel with `cancel_request(request)`.
 	 */
 	lspSpringAopMarkers: (request: RequestId, doc: DocId) => typedError<SpringAopMarker[] | null, IdeError>(__TAURI_INVOKE("lsp_spring_aop_markers", { request, doc })),
 	/**
@@ -6190,7 +6205,7 @@ export type BuildSettings = {
 	xcodeIndexBuild?: boolean,
 };
 
-export type BuildSystem = "maven" | "gradle" | "cargo" | "go" | "typescript" | "cmake" | "dotnet" | 
+export type BuildSystem = "maven" | "gradle" | "cargo" | "go" | "typescript" | "cmake" | "dotnet" | "sbt" | 
 /**  A Java project without a build tool, compiled from its Project Structure. */
 "javac";
 
@@ -8273,7 +8288,7 @@ export type DebugCapabilities = {
 	conditionalBreakpoints: boolean,
 	hitConditionalBreakpoints: boolean,
 	logPoints: boolean,
-	/**  HotSwap ("Reload Changed Classes"): java-debug's `redefineClasses` request. */
+	/**  HotSwap ("Reload Changed Classes"): java-debug's or java-analyzer's `redefineClasses` request. */
 	hotCodeReplace: boolean,
 	/**
 	 *  The session debugs a JVM, so it has a Memory view; [`DebugManager::jvm_memory_classes`]
@@ -9273,6 +9288,65 @@ export type EditableArguments = {
 	name: string | null,
 	documentation: string | null,
 	arguments: EditableArgument[],
+};
+
+/**
+ *  `[editing]` of a language definition: plain data for the editor's typing rules where the
+ *  language has no editor mode of its own (indentation) and everywhere (pairing), like the
+ *  rules built in for Python.
+ */
+export type EditingRules = EditingRules_Serialize | EditingRules_Deserialize;
+
+/**
+ *  `[editing]` of a language definition: plain data for the editor's typing rules where the
+ *  language has no editor mode of its own (indentation) and everywhere (pairing), like the
+ *  rules built in for Python.
+ */
+export type EditingRules_Deserialize = {
+	/**  Quotes auto-closed besides `'` and `"`, such as triple quotes. */
+	pairs?: string[],
+} & {
+	/**  A line whose code ends with one of these indents the next line (`{ ( [` always do). */
+	indentAfter?: string[],
+} | {
+	/**  A line whose code ends with one of these indents the next line (`{ ( [` always do). */
+	"indent-after"?: string[],
+} & {
+	/**  A statement starting with one of these words dedents the next line. */
+	dedentAfter?: string[],
+} | {
+	/**  A statement starting with one of these words dedents the next line. */
+	"dedent-after"?: string[],
+} & {
+	/**  String prefixes that may come right before a paired quote (`r`, `b`). */
+	stringPrefixes?: string[],
+} | {
+	/**  String prefixes that may come right before a paired quote (`r`, `b`). */
+	"string-prefixes"?: string[],
+} & {
+	/**  Backspace in leading whitespace goes to the nearest indent position. */
+	indentationBased?: boolean,
+} | {
+	/**  Backspace in leading whitespace goes to the nearest indent position. */
+	"indentation-based"?: boolean,
+};
+
+/**
+ *  `[editing]` of a language definition: plain data for the editor's typing rules where the
+ *  language has no editor mode of its own (indentation) and everywhere (pairing), like the
+ *  rules built in for Python.
+ */
+export type EditingRules_Serialize = {
+	/**  A line whose code ends with one of these indents the next line (`{ ( [` always do). */
+	indentAfter: string[],
+	/**  A statement starting with one of these words dedents the next line. */
+	dedentAfter: string[],
+	/**  Quotes auto-closed besides `'` and `"`, such as triple quotes. */
+	pairs: string[],
+	/**  String prefixes that may come right before a paired quote (`r`, `b`). */
+	stringPrefixes: string[],
+	/**  Backspace in leading whitespace goes to the nearest indent position. */
+	indentationBased: boolean,
 };
 
 /**  Editor › General › Appearance. */
@@ -12027,6 +12101,17 @@ export type JavaLaunchInfo = {
 	projectRoot: IpcPath | null,
 	classPaths: string[],
 	modulePaths: string[],
+	/**
+	 *  Class directories the IDE's Java build wrote for this launch (empty when it built
+	 *  nothing and none were recorded). java-analyzer's `redefineClasses` reloads the changed
+	 *  `.class` files under them, since unlike java-debug it has no build deltas to follow.
+	 */
+	outputDirs: string[],
+	/**
+	 *  Class files javac wrote in this build (empty when jdtls or a build tool compiled):
+	 *  java-analyzer's `redefineClasses` reloads exactly these instead of scanning for changes.
+	 */
+	writtenClasses: string[],
 	/**  Path list separator of the host that runs the JVM. */
 	pathListSeparator: string,
 	/**  JDK home jdtls compiles the project against. */
@@ -12482,6 +12567,8 @@ export type LanguageInfo_Deserialize = {
 	scratchTemplate?: string | null,
 	/**  Syntax nodes whose `<` `>` rainbow brackets colour (Color Scheme › Rainbow brackets). */
 	rainbowBrackets?: RainbowBracketNodes,
+	/**  Typing rules (`[editing]`): indentation where the language has no editor mode, pairing. */
+	editing?: EditingRules_Deserialize,
 };
 
 /**  The UI-facing view of a language. */
@@ -12507,6 +12594,8 @@ export type LanguageInfo_Serialize = {
 	scratchTemplate?: string | null,
 	/**  Syntax nodes whose `<` `>` rainbow brackets colour (Color Scheme › Rainbow brackets). */
 	rainbowBrackets?: RainbowBracketNodes,
+	/**  Typing rules (`[editing]`): indentation where the language has no editor mode, pairing. */
+	editing?: EditingRules_Serialize,
 };
 
 export type LanguageServerSettings = LanguageServerSettings_Serialize | LanguageServerSettings_Deserialize;
@@ -17599,7 +17688,10 @@ export type SpringAopAdviceKind = "before" | "after" | "afterReturning" | "after
 export type SpringAopDirection = 
 /**  On an advised method: its targets are the advices applied to it. */
 "toAdvice" | 
-/**  On an advice method: its targets are the methods it advises. */
+/**
+ *  On an advice method: the methods it advises, counted in `target_count`; `targets` is
+ *  empty and the methods are fetched on click.
+ */
 "toAdvised";
 
 /**
@@ -17611,7 +17703,12 @@ export type SpringAopMarker = {
 	range: Range,
 	name: string,
 	direction: SpringAopDirection,
-	/**  Never empty. */
+	/**  The number of targets: non-zero. */
+	targetCount: number,
+	/**
+	 *  Never empty on a `ToAdvice` marker: the advices applied to the method, inline. Empty on a
+	 *  `ToAdvised` marker, whose targets are fetched on click with `spring_aop_advised`.
+	 */
 	targets: SpringAopTarget[],
 };
 
@@ -17715,6 +17812,15 @@ export type StackFrame_Deserialize = {
 	presentationHint: string | null,
 	/**  The frame's program counter, for [`DebugManager::disassemble`] (DAP `instructionPointerReference`). */
 	instructionPointerReference?: string | null,
+	/**  `path` is a cache file to download from this Source Link URL first (`debug_fetch_source`). */
+	sourceUrl?: string | null,
+	/**
+	 *  Why the frame has no source to show: `symbols` (none loaded for its module) or
+	 *  `source` (its symbols name a file that isn't on disk and can't be downloaded).
+	 */
+	missingSource?: string | null,
+	/**  The module (DLL file name) of a frame missing its symbols. */
+	module?: string | null,
 };
 
 export type StackFrame_Serialize = {
@@ -17727,6 +17833,15 @@ export type StackFrame_Serialize = {
 	presentationHint: string | null,
 	/**  The frame's program counter, for [`DebugManager::disassemble`] (DAP `instructionPointerReference`). */
 	instructionPointerReference?: string | null,
+	/**  `path` is a cache file to download from this Source Link URL first (`debug_fetch_source`). */
+	sourceUrl?: string | null,
+	/**
+	 *  Why the frame has no source to show: `symbols` (none loaded for its module) or
+	 *  `source` (its symbols name a file that isn't on disk and can't be downloaded).
+	 */
+	missingSource?: string | null,
+	/**  The module (DLL file name) of a frame missing its symbols. */
+	module?: string | null,
 };
 
 export type StagedText = {
